@@ -102,51 +102,46 @@ service cloud.firestore {
         && roomDoc(roomId).seating.hasAny([request.resource.data.target])
         && request.resource.data.abstain == false;
     }
-    // Lobby members may arrange the physical table before the game starts.
-    // They may reorder, add only their own UID, clear a ghost seat, or reclaim
-    // a seat held by another device under the same friend profile (trusted
-    // group: friendIds are labels, not passwords).
+    // A profile is a public label, not a password. Only this narrow lobby
+    // handoff may change another member: matching nonempty profile id, the
+    // real prior seat, and departure + claimant seating in the same commit.
+    function validProfileHandoff(roomId, oldUid, oldMember, newMember, nextSeating) {
+      let claimant = getAfter(/databases/$(database)/documents/rooms/$(roomId)/members/$(uid())).data;
+      return oldUid != uid()
+        && oldMember.leftAtRound == null
+        && oldMember.get('friendId', '') is string
+        && oldMember.get('friendId', '') != ''
+        && claimant.get('friendId', '') == oldMember.get('friendId', '')
+        && claimant.leftAtRound == null
+        && newMember.leftAtRound == currentRound(roomId)
+        && nextSeating.hasAny([uid()])
+        && !nextSeating.hasAny([oldUid]);
+    }
+    function seatHandoff(roomId, oldUid, nextSeating) {
+      return validProfileHandoff(roomId, oldUid,
+        get(/databases/$(database)/documents/rooms/$(roomId)/members/$(oldUid)).data,
+        getAfter(/databases/$(database)/documents/rooms/$(roomId)/members/$(oldUid)).data,
+        nextSeating);
+    }
+    // Lobby members can reorder, seat themselves, or remove only themselves.
+    // Moving somebody else's seat must be a validated same-profile handoff.
     function memberArrangesLobbySeating(roomId) {
+      let before = resource.data.seating;
+      let after = request.resource.data.seating;
+      let removed = before.removeAll(after);
+      let added = after.removeAll(before);
       return inPhase(roomId, 'lobby')
-        && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['seating'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seating'])
         && existsAfter(/databases/$(database)/documents/rooms/$(roomId)/members/$(uid()))
-        && request.resource.data.seating.size() <= 12
-        && request.resource.data.seating.toSet().size()
-             == request.resource.data.seating.size()
+        && after.size() <= 12
+        && after.toSet().size() == after.size()
         && (
-          (getAfter(/databases/$(database)/documents/rooms/$(roomId)/members/$(uid()))
-               .data.leftAtRound == null
-            && request.resource.data.seating.size() == resource.data.seating.size()
-            && request.resource.data.seating.toSet()
-               .hasAll(resource.data.seating.toSet())
-            && request.resource.data.seating.toSet().size()
-               == resource.data.seating.toSet().size())
-          || (getAfter(/databases/$(database)/documents/rooms/$(roomId)/members/$(uid()))
-               .data.leftAtRound == null
-            && request.resource.data.seating.size() == resource.data.seating.size() + 1
-            && request.resource.data.seating.toSet().size()
-               == resource.data.seating.toSet().size() + 1
-            && request.resource.data.seating.toSet()
-               .hasAll(resource.data.seating.toSet())
-            && request.resource.data.seating.toSet().hasAll([uid()])
-            && !resource.data.seating.toSet().hasAny([uid()]))
-          // Clear one ghost seat (any uid) so a second phone can sit down.
-          || (request.resource.data.seating.size() == resource.data.seating.size() - 1
-            && resource.data.seating.toSet()
-               .hasAll(request.resource.data.seating.toSet())
-            && request.resource.data.seating.toSet().size()
-               == request.resource.data.seating.size())
-          // Reclaim: replace one other seated uid with self, same table size.
-          || (getAfter(/databases/$(database)/documents/rooms/$(roomId)/members/$(uid()))
-               .data.leftAtRound == null
-            && request.resource.data.seating.size() == resource.data.seating.size()
-            && request.resource.data.seating.toSet().size()
-               == request.resource.data.seating.size()
-            && request.resource.data.seating.toSet().hasAll([uid()])
-            && !resource.data.seating.toSet().hasAny([uid()])
-            && request.resource.data.seating.hasOnly(
-                 resource.data.seating.concat([uid()])))
+          (getAfter(/databases/$(database)/documents/rooms/$(roomId)/members/$(uid())).data.leftAtRound == null
+            && removed.size() == 0
+            && (added.size() == 0 || (added.size() == 1 && added.hasOnly([uid()]))))
+          || (removed.size() == 1 && removed.hasOnly([uid()]) && added.size() == 0)
+          || (removed.size() == 1 && added.hasOnly([uid()])
+            && seatHandoff(roomId, removed[0], after))
         );
     }
     // Emergency recovery is a deliberate, trusted-group action. Firestore
@@ -197,8 +192,7 @@ service cloud.firestore {
             || (isHost(roomId)
                 && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
                      ['activeRoles', 'config', 'seating', 'pausedAt', 'discussionEndsAt']
-                   ))
-            || memberArrangesLobbySeating(roomId))
+                   )))
             && !changed('refereeUid')
             && !changed('hostUid')
         // Whether this evening counts is fixed when the room is made. A room
@@ -243,6 +237,9 @@ service cloud.firestore {
           // the explicit phrase required by the app's warning dialog.
           || memberClaimsEmergencyControl(roomId)
         );
+
+      // Seat-only permission is separate from unrelated control state.
+      allow update: if signedIn() && memberArrangesLobbySeating(roomId);
 
       allow delete: if isHost(roomId)
         && resource.data.phase == 'lobby'
@@ -531,11 +528,12 @@ service cloud.firestore {
                ['uid', 'joinedAtRound', 'leftAtRound', 'friendId', 'friendName']
              )
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
-               ['friendId', 'friendName']
+               ['friendId', 'friendName', 'leftAtRound']
              )
           && request.resource.data.uid == resource.data.uid
           && request.resource.data.joinedAtRound == resource.data.joinedAtRound
-          && request.resource.data.leftAtRound == resource.data.leftAtRound
+          && (request.resource.data.leftAtRound == resource.data.leftAtRound
+            || request.resource.data.leftAtRound == null)
           && request.resource.data.friendId is string
           && request.resource.data.friendName is string
           && request.resource.data.friendName.size() > 0;
@@ -545,17 +543,8 @@ service cloud.firestore {
         // would erase rounds you actually played, and `joinedAtRound` must
         // never move at all — it is the seed.
         //
-        // In the lobby, any signed-in device may mark somebody left: that is
-        // how a second phone reclaims a test seat, and how Spelers beheren
-        // clears ghosts without being the host. Mid-round only the owner,
-        // host or referee may — the deal already includes that seat.
         allow update: if signedIn()
-          && (
-               memberUid == uid()
-               || isHost(roomId)
-               || isReferee(roomId)
-               || inPhase(roomId, 'lobby')
-             )
+          && (memberUid == uid() || isHost(roomId) || isReferee(roomId))
           && request.resource.data.keys().hasOnly(
                ['uid', 'joinedAtRound', 'leftAtRound', 'friendId', 'friendName']
              )
@@ -574,6 +563,17 @@ service cloud.firestore {
                || (resource.data.leftAtRound != null
                  && request.resource.data.leftAtRound == null)
              );
+
+        // A non-privileged claimant may mark the old SAME-profile seat left
+        // only as part of the corresponding lobby seating transaction.
+        allow update: if signedIn() && inPhase(roomId, 'lobby')
+          && request.resource.data.keys().hasOnly(
+               ['uid', 'joinedAtRound', 'leftAtRound', 'friendId', 'friendName']
+             )
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['leftAtRound'])
+          && roomDoc(roomId).seating.hasAny([memberUid])
+          && validProfileHandoff(roomId, memberUid, resource.data, request.resource.data,
+            getAfter(/databases/$(database)/documents/rooms/$(roomId)).data.seating);
 
         // Membership is history. A round you played happened whether or not
         // you are still in the room, and the scoreboard is rebuilt from it.

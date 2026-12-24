@@ -293,7 +293,7 @@ describe('FirestoreBackend through the real emulators', () => {
       .toMatchObject({ friendId: 'friend-rieks', leftAtRound: null });
   });
 
-  it('reclaims by display name when a previously used name minted a forked friend id', async () => {
+  it('rejects a forked ID with a matching display name rather than evicting someone', async () => {
     const tablet = await client('reclaim-name-tablet');
     const roomId = await tablet.backend.createRoom(roomOptions(false, 'tablet'));
     const phoneA = await client('reclaim-name-a');
@@ -302,13 +302,79 @@ describe('FirestoreBackend through the real emulators', () => {
     await phoneA.backend.joinRoom(roomId, 'Rieks', {
       friendId: 'friend-old', friendName: 'Rieks',
     });
-    await phoneB.backend.joinRoom(roomId, 'Rieks', {
+    await expect(phoneB.backend.joinRoom(roomId, 'Rieks', {
       friendId: 'friend-new', friendName: 'rieks',
-    });
+    })).rejects.toThrow(/wordt al gebruikt/);
 
-    expect(await readRoom(tablet.db, roomId)).toMatchObject({ seating: [phoneB.uid] });
+    expect(await readRoom(tablet.db, roomId)).toMatchObject({ seating: [phoneA.uid] });
     expect((await getDoc(doc(tablet.db, paths.member(roomId, phoneA.uid)))).data())
-      .toMatchObject({ leftAtRound: 0 });
+      .toMatchObject({ leftAtRound: null });
+  });
+
+  it('keeps guests named like an existing profile and preserves explicit rejoin identity', async () => {
+    const host = await client('guest-host');
+    const roomId = await host.backend.createRoom(roomOptions(false));
+    const phone = await client('guest-owner');
+    const guest = await client('guest-guest');
+    await phone.backend.joinRoom(roomId, 'Rieks', { friendId: 'f:old', friendName: 'Rieks' });
+    await guest.backend.joinRoom(roomId, 'Rieks');
+    expect(await readRoom(host.db, roomId)).toMatchObject({ seating: [phone.uid, guest.uid] });
+    await host.backend.removePlayer(roomId, phone.uid);
+    await phone.backend.joinRoom(roomId, 'Rieks');
+    expect((await getDoc(doc(host.db, paths.member(roomId, phone.uid)))).data())
+      .toMatchObject({ friendId: 'f:old', leftAtRound: null });
+    await host.backend.removePlayer(roomId, phone.uid);
+    await phone.backend.joinRoom(roomId, 'Sanne', { friendId: 'f:new', friendName: 'Sanne' });
+    expect((await getDoc(doc(host.db, paths.member(roomId, phone.uid)))).data())
+      .toMatchObject({ friendId: 'f:new', friendName: 'Sanne', leftAtRound: null, joinedAtRound: 1 });
+  });
+
+  it('retries concurrent rejoin claims against the actual updated seating', async () => {
+    const host = await client('race-host');
+    const roomId = await host.backend.createRoom(roomOptions(false));
+    const a = await client('race-a');
+    const b = await client('race-b');
+    const c = await client('race-c');
+    const friend = { friendId: 'f:race', friendName: 'Rieks' };
+    await a.backend.joinRoom(roomId, 'Rieks', friend);
+    await Promise.all([b.backend.joinRoom(roomId, 'Rieks', friend), c.backend.joinRoom(roomId, 'Rieks', friend)]);
+    const room = await readRoom(host.db, roomId);
+    expect(room.seating).toHaveLength(1);
+    const members = await getDocs(collection(host.db, paths.members(roomId)));
+    const active = members.docs.filter(m => m.data().leftAtRound === null);
+    expect(active.map(m => m.id)).toEqual(room.seating);
+  });
+
+  it('transfers exactly one seat at a full twelve-player lobby', async () => {
+    const host = await client('full-host');
+    const roomId = await host.backend.createRoom(roomOptions(false));
+    const first = await client('full-first');
+    const friend = { friendId: 'f:full', friendName: 'Rieks' };
+    await first.backend.joinRoom(roomId, 'Rieks', friend);
+    for (let i = 0; i < 11; i++) {
+      const guest = await client('full-guest-' + i);
+      await guest.backend.joinRoom(roomId, 'Guest ' + i);
+    }
+    const before = (await readRoom(host.db, roomId)).seating as string[];
+    expect(before).toHaveLength(12);
+    const next = await client('full-next');
+    await next.backend.joinRoom(roomId, 'Rieks', friend);
+    const after = (await readRoom(host.db, roomId)).seating as string[];
+    expect(after).toHaveLength(12);
+    expect(new Set(after)).toEqual(new Set([...before.filter(uid => uid !== first.uid), next.uid]));
+  });
+
+  it('allows same-profile selection from an already seated device as one transfer', async () => {
+    const host = await client('select-host');
+    const roomId = await host.backend.createRoom(roomOptions(false));
+    const a = await client('select-a');
+    const b = await client('select-b');
+    const friend = { friendId: 'f:select', friendName: 'Rieks' };
+    await a.backend.joinRoom(roomId, 'Rieks', friend);
+    await b.backend.joinRoom(roomId, 'Sanne');
+    await b.backend.setFriendProfile(roomId, friend);
+    expect(await readRoom(host.db, roomId)).toMatchObject({ seating: [b.uid] });
+    expect((await getDoc(doc(host.db, paths.member(roomId, a.uid)))).data()).toMatchObject({ leftAtRound: 0 });
   });
 
   it('createFriend reuses an existing profile for the same name', async () => {

@@ -325,7 +325,7 @@ async function start(): Promise<void> {
     void maybeResumeReferee();
   });
   window.setInterval(refreshDiscussionTimer, 250);
-  window.setInterval(() => { void pulsePresence(); }, 20_000);
+  window.setInterval(() => { void pulsePresence(); }, 30_000);
   document.addEventListener('visibilitychange', onRefereeVisibility);
 
   // The group, rather than one evening: both span every room, so both are
@@ -492,7 +492,7 @@ const actions: AppActions = {
     try {
       await backend.joinRoom(code, displayName, local.friend
         ? { friendId: local.friend.id, friendName: local.friend.displayName }
-        : undefined);
+        : local.identityKind === 'guest' ? { friendId: '', friendName: displayName } : undefined);
     } catch (err) {
       local.error = joinFailureMessage(err);
       return;
@@ -521,7 +521,11 @@ const actions: AppActions = {
   async onRejoin() {
     const roomId = controller.current().roomId;
     if (!roomId) return;
-    await attempt(() => backend.joinRoom(roomId, local.displayName || 'Speler'));
+    const displayName = local.displayName || 'Speler';
+    await attempt(() => backend.joinRoom(roomId, displayName, local.friend
+      ? { friendId: local.friend.id, friendName: local.friend.displayName }
+      : local.identityKind === 'guest' ? { friendId: '', friendName: displayName } : undefined));
+
   },
 
   /**
@@ -732,7 +736,9 @@ async function maybeResumeReferee(): Promise<void> {
 
 async function pulsePresence(): Promise<void> {
   const state = controller?.current();
-  if (!state?.roomId || document.visibilityState === 'hidden') return;
+  // The indicator is only rendered in the lobby; avoid listener read/write
+  // churn during actual play on the free Spark plan.
+  if (!state?.roomId || state.room?.phase !== 'lobby' || document.visibilityState === 'hidden') return;
   const member = state.room?.members.find((entry) => entry.uid === state.uid);
   if (!member || member.leftAtRound !== null) return;
   try {

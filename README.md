@@ -28,6 +28,7 @@ something is **a browser at the table**.
 - **Safe regardless:** ordinary players cannot read each other's cards. Each
   player's secret lives in a document whose rule is "readable only by its owner."
   Player B cannot fetch player A's card, devtools or not.
+- **Friend profiles are public labels, not passwords.** In the lobby, explicitly choosing the same profile on a new device can transfer its seat; it does not transfer referee/host authority or disclose cards. Only the host/referee can remove unrelated players. A guest with the same name stays separate.
 - **The referee is the exposure.** Whoever computes the resolution holds every
   role in memory.
 - **The referee's tab must stay open** for the whole night. Lock the phone or

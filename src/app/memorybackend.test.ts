@@ -305,7 +305,7 @@ describe('starting a game', () => {
     });
   });
 
-  it('lets any lobby member clear a ghost seat', async () => {
+  it('allows only host or referee to clear an unrelated ghost seat', async () => {
     const world = new MemoryWorld(seededRandom(29));
     const tablet = world.device('tablet');
     const roomId = await tablet.createRoom({
@@ -316,13 +316,14 @@ describe('starting a game', () => {
     const b = world.device('phone-b');
     await a.joinRoom(roomId, 'Paul');
     await b.joinRoom(roomId, 'Ivo');
-    await b.removePlayer(roomId, a.uid);
+    await expect(b.removePlayer(roomId, a.uid)).rejects.toThrow(/host or referee only/);
+    await tablet.removePlayer(roomId, a.uid);
     const room = await readRoomOnce(b, roomId);
     expect(room.seating).toEqual(['phone-b']);
     expect(room.members.find((member) => member.uid === 'phone-a')?.leftAtRound).toBe(0);
   });
 
-  it('reclaims by display name when a typed name minted a forked friend id', async () => {
+  it('rejects a forked friend ID rather than evicting someone with the same name', async () => {
     const world = new MemoryWorld(seededRandom(31));
     const tablet = world.device('tablet');
     const roomId = await tablet.createRoom({
@@ -332,11 +333,32 @@ describe('starting a game', () => {
     const phoneA = world.device('phone-a');
     const phoneB = world.device('phone-b');
     await phoneA.joinRoom(roomId, 'Rieks', { friendId: 'f:old', friendName: 'Rieks' });
-    await phoneB.joinRoom(roomId, 'Rieks', { friendId: 'f:new', friendName: 'rieks' });
+    await expect(phoneB.joinRoom(roomId, 'Rieks', { friendId: 'f:new', friendName: 'rieks' })).rejects.toThrow(/wordt al gebruikt/);
 
     const room = await readRoomOnce(tablet, roomId);
-    expect(room.seating).toEqual(['phone-b']);
-    expect(room.members.find((member) => member.uid === 'phone-a')?.leftAtRound).toBe(0);
+    expect(room.seating).toEqual(['phone-a']);
+    expect(room.members.find((member) => member.uid === 'phone-a')?.leftAtRound).toBeNull();
+  });
+
+  it('keeps a guest with the same display name separate and allows a member to rejoin', async () => {
+    const world = new MemoryWorld(seededRandom(34));
+    const host = world.device('host');
+    const roomId = await host.createRoom({
+      displayName: 'Tafel', activeRoles: DEFAULT_ACTIVE_ROLES, config: TWO_ROUND_CONFIG, playing: false,
+    });
+    const phone = world.device('owner');
+    const guest = world.device('guest');
+    await phone.joinRoom(roomId, 'Rieks', { friendId: 'f:old', friendName: 'Rieks' });
+    await guest.joinRoom(roomId, 'Rieks');
+    expect((await readRoomOnce(host, roomId)).seating).toEqual(['owner', 'guest']);
+    await host.removePlayer(roomId, phone.uid);
+    await phone.joinRoom(roomId, 'Rieks');
+    expect((await readRoomOnce(host, roomId)).members.find(m => m.uid === 'owner'))
+      .toMatchObject({ friendId: 'f:old', leftAtRound: null });
+    await host.removePlayer(roomId, phone.uid);
+    await phone.joinRoom(roomId, 'Sanne', { friendId: 'f:new', friendName: 'Sanne' });
+    expect((await readRoomOnce(host, roomId)).members.find(m => m.uid === 'owner'))
+      .toMatchObject({ friendId: 'f:new', leftAtRound: null });
   });
 
   it('createFriend returns the existing profile for the same name', async () => {

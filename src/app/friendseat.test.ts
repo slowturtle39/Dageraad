@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  assertFriendProfileAvailable, assertUniqueFriendProfiles, occupiedFriendSeat,
+  assertFriendProfileAvailable, assertUniqueFriendProfiles, occupiedFriendSeat, reclaimableFriendSeat,
 } from './friendseat.js';
 import type { SessionMember } from './session.js';
 
@@ -51,6 +51,16 @@ describe('occupiedFriendSeat', () => {
   });
 });
 
+describe('reclaimableFriendSeat', () => {
+  const members = [member('a', 'f:old', 'Rieks')];
+  it('only transfers the exact same profile id', () => {
+    expect(reclaimableFriendSeat(members, ['a'], 'b', { friendId: 'f:old', friendName: 'Rieks' })?.uid).toBe('a');
+    expect(() => reclaimableFriendSeat(members, ['a'], 'b', { friendId: 'f:new', friendName: 'rieks' })).toThrow(/wordt al gebruikt/);
+  });
+  it('does not let a guest named the same as a registered friend take a seat', () => {
+    expect(reclaimableFriendSeat(members, ['a'], 'b', { friendId: '', friendName: 'Rieks' })).toBeNull();
+  });
+});
 describe('assertUniqueFriendProfiles', () => {
   it('rejects two seated copies of one friend id', () => {
     expect(() => assertUniqueFriendProfiles(

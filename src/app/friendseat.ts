@@ -7,11 +7,12 @@ import type { SessionMember } from './session.js';
  * A friendId is a label for all-time history, not a login. Still, two phones
  * claiming the same label in one lobby is almost always "I tested on the other
  * device and now I am here" — not two people who both want to be Milan. The
- * join path reclaims the old seat rather than leaving a silent duplicate that
- * only fails when somebody tries to deal.
+ * join path reclaims the old seat for the exact same profile id. A forked
+ * normalized name is detected too, but requires host intervention rather than
+ * auto-evicting a different profile.
  *
- * Matching is by friendId first, then by normalised friendName: typing the
- * same name used to mint a fresh friendId and leave the old seat in place.
+ * Guests never claim or reclaim a profile. No profile grants control of the
+ * game or access to another player's private cards.
  */
 
 export interface OccupiedFriendSeat {
@@ -34,7 +35,8 @@ export function occupiedFriendSeat(
 ): OccupiedFriendSeat | null {
   const friendId = typeof claim === 'string' ? claim : claim.friendId;
   const friendName = typeof claim === 'string' ? undefined : claim.friendName;
-  if (!friendId && !friendName) return null;
+  // Guests carry names for display only; they can never claim a profile.
+  if (!friendId) return null;
   const seated = new Set(seating);
 
   if (friendId) {
@@ -64,6 +66,24 @@ export function occupiedFriendSeat(
     friendId: byName.friendId,
     ...(byName.friendName ? { friendName: byName.friendName } : {}),
   };
+}
+
+/**
+ * Only an identical, nonempty profile id is an automatic transfer.
+ * A legacy fork with a matching name (or multiple occupied seats) needs
+ * the host to resolve the ambiguity; don't evict a different identity.
+ */
+export function reclaimableFriendSeat(
+  members: SessionMember[], seating: string[], ownUid: string, claim: FriendSeatClaim,
+): OccupiedFriendSeat | null {
+  const match = occupiedFriendSeat(members, seating, ownUid, claim);
+  if (!match) return null;
+  if (match.friendId !== claim.friendId || occupiedFriendSeat(
+    members.filter((member) => member.uid !== match.uid), seating, ownUid, claim,
+  )) {
+    throw duplicateFriendProfileError(match.friendName);
+  }
+  return match;
 }
 
 export function assertUniqueFriendProfiles(
@@ -103,7 +123,7 @@ export function duplicateFriendProfileError(name?: string): Error {
   const profile = name ? ` \u201c${name}\u201d` : '';
   return new Error(
     `Profiel${profile} wordt al gebruikt op een ander apparaat in deze kamer. `
-    + 'Verwijder onder Spelers beheren het oude apparaat, of kies via Menu > '
+    + 'Vraag de tafelbeheerder het oude apparaat te verwijderen onder Spelers beheren, of kies via Menu > '
     + 'Profielen voor Eenmalig spelen (geen statistieken).',
   );
 }

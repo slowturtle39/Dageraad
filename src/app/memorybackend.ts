@@ -22,7 +22,7 @@ import {
   type RoundRecord, type SessionMember,
 } from './session.js';
 import {
-  assertFriendProfileAvailable, assertUniqueFriendProfiles, occupiedFriendSeat,
+  assertFriendProfileAvailable, assertUniqueFriendProfiles, reclaimableFriendSeat,
 } from './friendseat.js';
 
 /** Names for AI players. Recognisably not people, and short enough to fit. */
@@ -252,25 +252,26 @@ class MemoryBackend implements Backend {
       // leaving. Coming back re-uses their original seed rather than handing
       // them a fresh one; otherwise stepping out for a round would be a way to
       // top your score up off the bottom of the table.
-      existing.displayName = displayName;
-      existing.departed = false;
-      existing.lastSeen = Date.now();
       const member = r.view.members.find((m) => m.uid === this.uid);
       if (member) {
+        const label = (friend && r.view.phase === 'lobby') ? friend : {
+          friendId: member.friendId ?? '', friendName: member.friendName ?? displayName,
+        };
+        if (r.view.phase === 'lobby') {
+          this.reclaimFriendSeat(r, label);
+          if (!r.view.seating.includes(this.uid)) r.view.seating.push(this.uid);
+        } else {
+          assertFriendProfileAvailable(r.view.members, r.view.seating, this.uid, label.friendId, label.friendName);
+        }
         member.leftAtRound = null;
-        if (friend) {
-          if (r.view.phase === 'lobby') {
-            this.reclaimFriendSeat(r, friend);
-          } else {
-            assertFriendProfileAvailable(
-              r.view.members, r.view.seating, this.uid,
-              friend.friendId, friend.friendName,
-            );
-          }
+        if (friend && r.view.phase === 'lobby') {
           member.friendId = friend.friendId;
           member.friendName = friend.friendName;
         }
       }
+      existing.displayName = displayName;
+      existing.departed = false;
+      existing.lastSeen = Date.now();
       this.world.notify(roomId);
       return;
     }
@@ -326,7 +327,8 @@ class MemoryBackend implements Backend {
     if (r.view.phase !== 'lobby') throw new Error('profiles are frozen once the game starts');
     const member = r.view.members.find((entry) => entry.uid === this.uid);
     if (!member || member.leftAtRound !== null) throw new Error('active member only');
-    this.reclaimFriendSeat(r, friend);
+    const reclaimed = this.reclaimFriendSeat(r, friend);
+    if (reclaimed && !r.view.seating.includes(this.uid)) r.view.seating.push(this.uid);
     member.friendId = friend.friendId;
     member.friendName = friend.friendName;
     this.world.notify(roomId);
@@ -342,16 +344,17 @@ class MemoryBackend implements Backend {
   private reclaimFriendSeat(
     r: RoomRecord,
     claim: { friendId: string; friendName?: string },
-  ): void {
-    const occupied = occupiedFriendSeat(
+  ): boolean {
+    const occupied = reclaimableFriendSeat(
       r.view.members, r.view.seating, this.uid, claim,
     );
-    if (!occupied) return;
+    if (!occupied) return false;
     const member = r.view.members.find((entry) => entry.uid === occupied.uid);
     if (member) member.leftAtRound = Math.max(0, r.view.round);
     const player = r.players.get(occupied.uid);
     if (player) player.departed = true;
     r.view.seating = r.view.seating.filter((uid) => uid !== occupied.uid);
+    return true;
   }
 
   async leaveRoom(roomId: string): Promise<void> {
@@ -667,17 +670,7 @@ class MemoryBackend implements Backend {
 
   async removePlayer(roomId: string, playerUid: string): Promise<void> {
     const r = this.world.room(roomId);
-    // Lobby: any active member may clear a ghost seat (another phone still
-    // listed after testing). Mid-round only host/referee — the deal is fixed.
-    if (r.view.phase === 'lobby') {
-      const self = r.view.members.find((entry) => entry.uid === this.uid);
-      const privileged = r.view.hostUid === this.uid || r.view.refereeUid === this.uid;
-      if (!privileged && (!self || self.leftAtRound !== null)) {
-        throw new Error('active member, host, or referee only');
-      }
-    } else {
-      this.requireHostOrReferee(r);
-    }
+    this.requireHostOrReferee(r);
     const player = r.players.get(playerUid);
     const member = r.view.members.find((entry) => entry.uid === playerUid);
     if (!player || !member) throw new Error('player not found');
