@@ -170,6 +170,8 @@ export interface PlayerDoc {
   displayName: string;
   avatar: string | null;
   joinedAt: number;
+  /** Soft presence; updated while the tab is open. Optional for older docs. */
+  lastSeen?: number;
   /**
    * An AI player, added by the controlling browser to fill out a practice
    * table.
@@ -345,8 +347,8 @@ export interface SessionMemberDoc {
   /**
    * Which human this device is, for history that spans evenings.
    *
-   * A LABEL, never an authorisation. Every rule still keys off the uid; this
-   * only says whose row in the all-time table a finished round belongs to. It
+   * A public LABEL, not an authentication credential. It identifies history
+   * and the exact-profile lobby handoff; game authority still uses the uid. It
    * is on the member document rather than looked up later because a player can
    * go home, and the record of who was here has to survive them leaving.
    */

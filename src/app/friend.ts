@@ -15,7 +15,8 @@
  *
  * The two are kept strictly apart. The uid stays the security identity and is
  * what the rules check. The friendId is a LABEL carried alongside, used only
- * for grouping history. Nothing is authorised because of it.
+ * for grouping history and a narrowly checked, same-profile lobby seat
+ * handoff. It never authenticates the person or grants game authority.
  */
 
 export interface FriendProfile {
@@ -66,7 +67,26 @@ export function findByName(
 ): FriendProfile | null {
   const key = nameKey(name);
   if (!key) return null;
-  return profiles.find((p) => nameKey(p.displayName) === key) ?? null;
+  return profiles.filter((p) => nameKey(p.displayName) === key)
+    .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))[0] ?? null;
+}
+
+/**
+ * Prefer an existing profile over creating a fork.
+ *
+ * Typing "Rieks" again after testing must return the SAME friendId. A second
+ * id with the same display name silently splits all-time history and also
+ * bypasses lobby seat reclaim (which keys off friendId).
+ */
+export function resolveFriendForName(
+  profiles: FriendProfile[],
+  name: string,
+): { kind: 'existing'; profile: FriendProfile } | { kind: 'new'; displayName: string } | null {
+  const displayName = normaliseName(name);
+  if (!displayName) return null;
+  const existing = findByName(profiles, displayName);
+  if (existing) return { kind: 'existing', profile: existing };
+  return { kind: 'new', displayName };
 }
 
 /** Profiles for a picker: alphabetical, so the same name is in the same place. */

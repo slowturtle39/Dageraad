@@ -152,6 +152,7 @@ function renderLobbyScreen(deps: AppDeps): HTMLElement {
     uid: p.uid,
     displayName: p.displayName,
     seatIndex: i as SeatIndex,
+    ...(p.lastSeen !== undefined ? { lastSeen: p.lastSeen } : {}),
     ...(p.isBot ? { isBot: true } : {}),
   }));
 
@@ -172,6 +173,8 @@ function renderLobbyScreen(deps: AppDeps): HTMLElement {
     canManageBots: mayManageBots(room, deps.state.uid),
     ...(deps.actions.onAddBot ? { onAddBot: deps.actions.onAddBot } : {}),
     ...(deps.actions.onRemoveBot ? { onRemoveBot: deps.actions.onRemoveBot } : {}),
+    // Only the host/referee manages unrelated seats. Exact-profile device
+    // transfers are performed automatically and atomically by the backend.
     canManagePlayers: room.phase === 'lobby'
       && (room.hostUid === deps.state.uid || room.refereeUid === deps.state.uid),
     ...(deps.actions.onRemovePlayer ? { onRemovePlayer: deps.actions.onRemovePlayer } : {}),

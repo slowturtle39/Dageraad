@@ -1,7 +1,7 @@
 import {
   collection, deleteField, doc, getDoc, getDocs, onSnapshot, runTransaction, setDoc,
   updateDoc, writeBatch,
-  type Firestore,
+  type Firestore, type Transaction,
 } from 'firebase/firestore';
 import { cardsForRoles, deal } from '../engine/deal.js';
 import { roleDef } from '../engine/roles.js';
@@ -23,13 +23,18 @@ import {
 } from '../app/session.js';
 import { FirestoreRoomStore } from './roomstore.js';
 import { FirestoreSessionStore } from './sessionstore.js';
-import { newFriendId, normaliseName, type FriendProfile } from '../app/friend.js';
+import {
+  findByName, newFriendId, normaliseName, type FriendProfile,
+} from '../app/friend.js';
+import {
+  assertFriendProfileAvailable, assertUniqueFriendProfiles, reclaimableFriendSeat,
+} from '../app/friendseat.js';
 import type { HistoryRecord } from '../stats/alltime.js';
 import {
   engineStateFromDoc, engineStateToDoc, paths,
   type FriendDoc, type HistoryDoc,
   type EngineStateDoc, type PlayerDoc, type PrivateDoc, type RoomDoc, type RoundDoc,
-  type VoteDoc,
+  type VoteDoc, type SessionMemberDoc,
 } from './schema.js';
 
 /**
@@ -156,7 +161,10 @@ export class FirestoreBackend implements Backend {
   }
 
   private async writePlayer(roomId: string, displayName: string): Promise<void> {
-    const player: PlayerDoc = { displayName, avatar: null, joinedAt: Date.now() };
+    const now = Date.now();
+    const player: PlayerDoc = {
+      displayName, avatar: null, joinedAt: now, lastSeen: now,
+    };
     await setDoc(doc(this.db, paths.player(roomId, this.uid)), player);
   }
 
@@ -179,49 +187,112 @@ export class FirestoreBackend implements Backend {
     const roomRef = this.roomRef(roomId);
     const memberRef = doc(this.db, paths.member(roomId, this.uid));
     const playerRef = doc(this.db, paths.player(roomId, this.uid));
-    await runTransaction(this.db, async (tx) => {
-      const [roomSnap, memberSnap] = await Promise.all([
-        tx.get(roomRef), tx.get(memberRef),
-      ]);
-      if (!roomSnap.exists()) throw new Error(`no room ${roomId}`);
-      const room = roomSnap.data() as RoomDoc;
-      if (room.refereeUid === this.uid && !memberSnap.exists()) {
+    await this.runSeatTransaction(roomId, async (tx, room) => {
+      const ownSnap = await tx.get(memberRef);
+      const own = ownSnap.exists() ? ownSnap.data() as SessionMemberDoc : null;
+      if (room.refereeUid === this.uid && !own) {
         throw new Error('the referee is not a player in this room');
       }
+      // Read the current seated members INSIDE the transaction, on every
+      // retry. A concurrent join changes room.seating and forces a retry;
+      // stale candidates from a pre-query cannot leave a duplicate behind.
+      const members = await this.readSeatedMembers(tx, roomId, room.seating);
+      const label = own && (!friend || room.phase !== 'lobby')
+        ? { friendId: own.friendId ?? '', friendName: own.friendName ?? displayName }
+        : friendLabel(friend, displayName);
 
-      const player: PlayerDoc = { displayName, avatar: null, joinedAt: Date.now() };
-      tx.set(playerRef, player);
-      if (memberSnap.exists()) {
-        const member = memberSnap.data() as { leftAtRound?: number | null };
-        if (member.leftAtRound !== null && member.leftAtRound !== undefined) {
+      let seating = [...room.seating];
+      if (room.phase === 'lobby') {
+        const reclaim = reclaimableFriendSeat(members, seating, this.uid, label);
+        if (reclaim) {
+          tx.update(doc(this.db, paths.member(roomId, reclaim.uid)), {
+            leftAtRound: room.currentRound,
+          });
+          seating = seating.filter((uid) => uid !== reclaim.uid);
+        }
+        if (!seating.includes(this.uid)) seating.push(this.uid);
+      } else {
+        assertFriendProfileAvailable(members, seating, this.uid, label.friendId, label.friendName);
+      }
+
+      const now = Date.now();
+      tx.set(playerRef, { displayName, avatar: null, joinedAt: now, lastSeen: now } satisfies PlayerDoc);
+      if (own) {
+        // Preserve the original round seed and never change an identity after
+        // dealing. An explicit lobby selection may reactivate AND relabel.
+        if (friend && room.phase === 'lobby') {
+          tx.update(memberRef, { ...label, leftAtRound: null });
+        } else if (own.leftAtRound !== null && own.leftAtRound !== undefined) {
           tx.update(memberRef, { leftAtRound: null });
         }
-        return;
+      } else {
+        tx.set(memberRef, {
+          uid: this.uid, joinedAtRound: room.currentRound + 1,
+          leftAtRound: null, ...label,
+        });
       }
+      if (seating.join(',') !== room.seating.join(',')) tx.update(roomRef, { seating });
+    });
+  }
 
-      const label = friendLabel(friend, displayName);
-      tx.set(memberRef, {
-        uid: this.uid,
-        joinedAtRound: room.currentRound + 1,
-        leftAtRound: null,
-        ...label,
-      });
-      if (room.phase === 'lobby' && !room.seating.includes(this.uid)) {
-        tx.update(roomRef, { seating: [...room.seating, this.uid] });
+  /**
+   * On a concurrent lobby handoff, the server may reject the stale departure
+   * before the SDK receives a version-conflict retry. Retry that DENIED write
+   * only when a fresh room read confirms the lobby seating actually changed.
+   * Unchanged authorization failures remain errors. No blanket retries.
+   */
+  private async runSeatTransaction(
+    roomId: string, operation: (tx: Transaction, room: RoomDoc) => Promise<void>,
+  ): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      const observed: { room?: RoomDoc } = {};
+      try {
+        await runTransaction(this.db, async (tx) => {
+          const snap = await tx.get(this.roomRef(roomId));
+          if (!snap.exists()) throw new Error(`no room ${roomId}`);
+          const room = snap.data() as RoomDoc;
+          observed.room = room;
+          await operation(tx, room);
+        });
+        return;
+      } catch (error) {
+        const code = (error as { code?: string })?.code;
+        if (code !== 'permission-denied' || attempt >= 2 || observed.room?.phase !== 'lobby') throw error;
+        const latest = await this.room(roomId);
+        if (latest.phase !== 'lobby' || latest.seating.join(',') === observed.room.seating.join(',')) throw error;
       }
+    }
+  }
+
+  private async readSeatedMembers(
+    tx: Transaction, roomId: string, seating: string[],
+  ): Promise<SessionMember[]> {
+    const snaps = await Promise.all(seating.map((uid) =>
+      tx.get(doc(this.db, paths.member(roomId, uid)))));
+    return snaps.flatMap((snap) => {
+      if (!snap.exists()) return [];
+      const data = snap.data() as SessionMemberDoc;
+      return [{ ...data, uid: snap.id }];
     });
   }
 
   async setFriendProfile(roomId: string, friend: FriendLabel): Promise<void> {
-    const room = await this.room(roomId);
-    if (room.phase !== 'lobby') throw new Error('profiles are frozen once the game starts');
-    const members = await this.readMembers(roomId);
-    const own = members.find((member) => member.uid === this.uid);
-    if (!own || own.leftAtRound !== null) throw new Error('active member only');
-    assertFriendProfileAvailable(members, room.seating, this.uid, friend.friendId);
-    await updateDoc(doc(this.db, paths.member(roomId, this.uid)), {
-      friendId: friend.friendId,
-      friendName: friend.friendName,
+    await this.runSeatTransaction(roomId, async (tx, live) => {
+      const roomRef = this.roomRef(roomId);
+      const ownRef = doc(this.db, paths.member(roomId, this.uid));
+      const ownSnap = await tx.get(ownRef);
+      if (live.phase !== 'lobby') throw new Error('profiles are frozen once the game starts');
+      const own = ownSnap.exists() ? ownSnap.data() as SessionMemberDoc : null;
+      if (!own || own.leftAtRound !== null) throw new Error('active member only');
+      const members = await this.readSeatedMembers(tx, roomId, live.seating);
+      const reclaim = reclaimableFriendSeat(members, live.seating, this.uid, friend);
+      if (reclaim) {
+        tx.update(doc(this.db, paths.member(roomId, reclaim.uid)), { leftAtRound: live.currentRound });
+        const seating = live.seating.filter((uid) => uid !== reclaim.uid);
+        if (!seating.includes(this.uid)) seating.push(this.uid);
+        tx.update(roomRef, { seating });
+      }
+      tx.update(ownRef, { friendId: friend.friendId, friendName: friend.friendName });
     });
   }
 
@@ -482,6 +553,7 @@ export class FirestoreBackend implements Backend {
    */
   watchPlayers(roomId: string, cb: (players: PlayerView[]) => void): Unsubscribe {
     let names = new Map<string, string>();
+    let lastSeen = new Map<string, number>();
     let botUids = new Set<string>();
     let seating: string[] = [];
     let members: SessionMember[] = [];
@@ -494,12 +566,14 @@ export class FirestoreBackend implements Backend {
       );
       const out: PlayerView[] = [...names].map(([uid, displayName]) => {
         const seat = seating.indexOf(uid);
+        const seen = lastSeen.get(uid);
         return {
           uid,
           displayName,
           seatIndex: seat < 0 ? null : (seat as SeatIndex),
           playing: seat >= 0,
           departed: departed.has(uid),
+          ...(seen !== undefined ? { lastSeen: seen } : {}),
           ...(botUids.has(uid) ? { isBot: true } : {}),
         };
       });
@@ -518,6 +592,12 @@ export class FirestoreBackend implements Backend {
         havePlayers = true;
         names = new Map(
           snap.docs.map((d) => [d.id, (d.data() as PlayerDoc).displayName ?? d.id]),
+        );
+        lastSeen = new Map(
+          snap.docs.flatMap((d) => {
+            const value = (d.data() as PlayerDoc).lastSeen;
+            return typeof value === 'number' ? [[d.id, value] as const] : [];
+          }),
         );
         botUids = new Set(
           snap.docs.filter((d) => (d.data() as PlayerDoc).isBot === true)
@@ -1076,6 +1156,19 @@ export class FirestoreBackend implements Backend {
   }
 
   async createFriend(displayName: string): Promise<FriendProfile> {
+    const snap = await getDocs(collection(this.db, paths.friends()));
+    const existing = findByName(
+      snap.docs.map((entry) => {
+        const data = entry.data() as FriendDoc;
+        return {
+          id: data.id ?? entry.id,
+          displayName: data.displayName ?? '',
+          createdAt: data.createdAt ?? 0,
+        };
+      }),
+      displayName,
+    );
+    if (existing) return existing;
     const profile: FriendProfile = {
       id: newFriendId(),
       displayName: normaliseName(displayName),
@@ -1083,6 +1176,15 @@ export class FirestoreBackend implements Backend {
     };
     await setDoc(doc(this.db, paths.friend(profile.id)), profile);
     return profile;
+  }
+
+  /** Advisory lobby presence; do not read before writing each heartbeat. */
+  async touchPresence(roomId: string): Promise<void> {
+    try {
+      await updateDoc(doc(this.db, paths.player(roomId, this.uid)), { lastSeen: Date.now() });
+    } catch (error) {
+      if ((error as { code?: string })?.code !== 'not-found') throw error;
+    }
   }
 }
 
@@ -1094,38 +1196,11 @@ function validateRoleSelection(roles: RoleId[]): void {
   }
 }
 
-function assertUniqueFriendProfiles(members: SessionMember[], seating: string[]): void {
-  const byUid = new Map(members.map((member) => [member.uid, member]));
-  const seen = new Map<string, SessionMember>();
-  for (const uid of seating) {
-    const member = byUid.get(uid);
-    const friendId = member?.friendId;
-    if (!friendId) continue;
-    if (seen.has(friendId)) throw duplicateFriendProfileError(member?.friendName);
-    seen.set(friendId, member!);
-  }
-}
-
-function assertFriendProfileAvailable(
-  members: SessionMember[], seating: string[], ownUid: string, friendId: string,
-): void {
-  if (!friendId) return;
-  const seated = new Set(seating);
-  const duplicate = members.find((member) => member.uid !== ownUid
-    && seated.has(member.uid) && member.leftAtRound === null && member.friendId === friendId);
-  if (duplicate) throw duplicateFriendProfileError(duplicate.friendName);
-}
-
 function assertExactRoleCount(roles: RoleId[], seatCount: number): void {
   const needed = seatCount + 3;
   if (roles.length !== needed) {
     throw new Error(`${seatCount} spelers hebben precies ${needed} kaarten nodig; er zijn er ${roles.length}.`);
   }
-}
-
-function duplicateFriendProfileError(name?: string): Error {
-  const profile = name ? ` \u201c${name}\u201d` : '';
-  return new Error(`Profiel${profile} wordt al gebruikt op een ander apparaat in deze kamer. Verwijder onder Spelers beheren het oude apparaat, of kies via Menu > Profielen voor Eenmalig spelen (geen statistieken).`);
 }
 
 /** Names for AI players. Recognisably not people, and short enough to fit. */

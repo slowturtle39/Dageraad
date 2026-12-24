@@ -3,7 +3,7 @@ import {
   assertFails, assertSucceeds, initializeTestEnvironment,
   type RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
-import { doc, getDoc, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, writeBatch } from 'firebase/firestore';
 import { afterAll, beforeAll, beforeEach, describe, it } from 'vitest';
 
 /**
@@ -225,10 +225,48 @@ describe('lobby seating', () => {
     }));
   });
 
-  it('does not let a member remove or replace an existing seated player', async () => {
+  it('rejects even active members removing or replacing unrelated seats', async () => {
+    await seed('lobby', 0, 0);
+    await assertFails(updateDoc(doc(as(CHARLIE), 'rooms', ROOM), { seating: [ALICE] }));
+    await assertFails(updateDoc(doc(as(CHARLIE), 'rooms', ROOM), { seating: [ALICE, CHARLIE] }));
+    await assertSucceeds(updateDoc(doc(as(HOST), 'rooms', ROOM), { seating: [ALICE] }));
+  });
+
+  it('rejects outsiders or other members marking somebody departed or reactivating them', async () => {
+    await seed('lobby', 0, 0);
+    for (const actor of ['outsider', CHARLIE]) {
+      await assertFails(updateDoc(doc(as(actor), 'rooms', ROOM, 'members', ALICE), { leftAtRound: 0 }));
+    }
+    await assertSucceeds(updateDoc(doc(as(ALICE), 'rooms', ROOM, 'members', ALICE), { leftAtRound: 0 }));
+    for (const actor of ['outsider', CHARLIE]) {
+      await assertFails(updateDoc(doc(as(actor), 'rooms', ROOM, 'members', ALICE), { leftAtRound: null }));
+    }
+  });
+
+  it('requires both the exact matching profile and the atomic departure/seat transfer', async () => {
+    await seed('lobby', 0, 0);
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await updateDoc(doc(db, 'rooms', ROOM, 'members', BOB), { friendId: 'f:bob', friendName: 'Bob' });
+      await updateDoc(doc(db, 'rooms', ROOM, 'members', CHARLIE), { friendId: 'f:bob', friendName: 'Bob' });
+    });
+    const db = as(CHARLIE);
+    await assertFails(updateDoc(doc(db, 'rooms', ROOM), { seating: [ALICE, CHARLIE] }));
+    await assertFails(updateDoc(doc(db, 'rooms', ROOM, 'members', BOB), { leftAtRound: 0 }));
+    const wrong = writeBatch(db);
+    wrong.update(doc(db, 'rooms', ROOM), { seating: [BOB, CHARLIE] });
+    wrong.update(doc(db, 'rooms', ROOM, 'members', ALICE), { leftAtRound: 0 });
+    await assertFails(wrong.commit());
+    const right = writeBatch(db);
+    right.update(doc(db, 'rooms', ROOM), { seating: [ALICE, CHARLIE] });
+    right.update(doc(db, 'rooms', ROOM, 'members', BOB), { leftAtRound: 0 });
+    await assertSucceeds(right.commit());
+  });
+
+  it('still refuses inventing a third party into the seating', async () => {
     await seed('lobby', 0, 0);
     await assertFails(updateDoc(doc(as(CHARLIE), 'rooms', ROOM), {
-      seating: [ALICE, CHARLIE],
+      seating: [ALICE, BOB, 'stranger-uid'],
     }));
   });
 });
